@@ -7,11 +7,11 @@ import (
 	"torrent/core"
 )
 
-func WritePieceToFile(torrent *core.TorrentMetaData, pieceIdx int, data []byte, dest string) bool {
+func WritePieceToFile(torrent *core.TorrentMetaData, pieceIdx int, begin int, data []byte, dest string) bool {
     // data can be a full piece OR a single block
     
     // Get file ranges for this piece
-    ranges := GetFileFromPiece(torrent, pieceIdx, data)
+    ranges := GetFileFromPiece(torrent, pieceIdx, begin, data)
     if len(ranges) == 0 {
         fmt.Printf("No files found for piece %d\n", pieceIdx)
         return false
@@ -70,9 +70,9 @@ type FileWriteRange struct {
     Length     int64
 }
 
-func GetFileFromPiece(torrent *core.TorrentMetaData, pieceIdx int, data []byte) []FileWriteRange{
+func GetFileFromPiece(torrent *core.TorrentMetaData, pieceIdx int, begin int,data []byte) []FileWriteRange{
 
-	pieceStart := int64(pieceIdx) * torrent.Info.Piece_length
+	pieceStart := int64(pieceIdx) * torrent.Info.Piece_length + int64(begin)
 	pieceEnd := pieceStart + int64(len(data))
 
 	var ranges []FileWriteRange

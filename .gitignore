@@ -4,3 +4,5 @@
 *.dll
 *.so
 *.dylib
+torrent_files/
+tests/

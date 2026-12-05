@@ -9,7 +9,9 @@ import (
 	"torrent/core"
 	"torrent/utils"
 	"io"
+	"sync"
 )
+
 
 func main() {
 	if len(os.Args) < 3{
@@ -91,20 +93,34 @@ func main() {
 	}
 
 	core.InitTorrentFileOutput(metadata.Info, downloadPath)
-	peerConn, err := utils.ConnectAndHandshake(metadata)
-	if err != nil {
-		fmt.Printf("Failed to connect: %s\n", err)
-		return
+
+	mg := utils.NewManager(metadata)
+
+	const targetPeers = 10
+	var wg sync.WaitGroup
+
+
+	for !mg.AllDone(){
+		for mg.NumLive()<targetPeers{
+			peerConn, err := utils.ConnectAndHandshake(metadata, mg)
+			            if err != nil {
+                fmt.Printf("Failed to connect: %s\n", err)
+                time.Sleep(time.Second)
+                break 
+            }
+
+			fmt.Printf("Connected to peer: %s:%s\n", peerConn.Peer.Ip, peerConn.Peer.Port)
+			
+			mg.AddPeer(peerConn)
+            wg.Add(1)
+
+			go func(pc *utils.PeerConn) {
+                defer wg.Done()
+                utils.BitLoop(pc, metadata, downloadPath, mg)
+            }(peerConn)
+		}
+		time.Sleep(500*time.Millisecond)
 	}
-
-	fmt.Printf("Connected to peer: %s:%s\n", peerConn.Peer.Ip, peerConn.Peer.Port)
-	fmt.Println("Handshake successful!")
-
-	numPieces := len(metadata.Info.Pieces)
-	piecesCheck := make(map[int]bool, numPieces)
-	for i := 0; i < numPieces; i++ {
-		piecesCheck[i] = false
-	}
-
-	utils.BitLoop(peerConn, metadata, piecesCheck, downloadPath)
+	wg.Wait()
+	fmt.Printf("download completed!")
 }

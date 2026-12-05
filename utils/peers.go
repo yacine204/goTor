@@ -22,6 +22,13 @@ type PeerConn struct {
 	Conn   net.Conn
 	Peer   PeerNode
 	PeerID string
+	writeMu sync.Mutex
+}
+
+func (pc *PeerConn) Write(b []byte) (int, error) {
+    pc.writeMu.Lock()
+    defer pc.writeMu.Unlock()
+    return pc.Conn.Write(b)
 }
 
 type PeerState int
@@ -84,21 +91,22 @@ func ConnectToPeer(peers []PeerNode) (PeerConn, error) {
 }
 
 
-func ConnectAndHandshake(torrent *core.TorrentMetaData) (*PeerConn, error) {
+func ConnectAndHandshake(torrent *core.TorrentMetaData, mg *Manager) (*PeerConn, error) {
 	for{
 		peers := ConnectTrackersAsync(torrent)
+		liveKeys := mg.LiveKeys()
 
 		var filteredPeers []PeerNode
 		failedPeersMutex.Lock()
 
 		for _, p := range peers{
 			key := p.Ip + ":" + p.Port
-			if !failedPeers[key]{
+			if !failedPeers[key] && !liveKeys[key]{
 				filteredPeers = append(filteredPeers, p)
 			}
 		}
 
-		if len(filteredPeers) == 0{
+		if len(filteredPeers) == 0 && mg.NumLive()==0{
 			fmt.Printf("all peers failed, resetting failed list\n")
 			for k:=range failedPeers{
 				delete(failedPeers, k)
@@ -150,7 +158,7 @@ func BitTorrentHandShake(peer *PeerConn, torrent *core.TorrentMetaData) (*net.Co
 	copy(handshake[28:48], info_hash)
 	copy(handshake[48:68], []byte(peerID))
 
-	n, err := peer.Conn.Write(handshake)
+	n, err := peer.Write(handshake)
 	if err != nil {
 		return nil, false, fmt.Errorf("%s", err)
 	}
@@ -180,28 +188,21 @@ func BitTorrentHandShake(peer *PeerConn, torrent *core.TorrentMetaData) (*net.Co
 }
 
 
-func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[int]bool, downloadPath string) {
+func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, downloadPath string, mg *Manager) {
 	receivedBlocks := make(map[int]map[int]bool)
 	pendingRequests := make(map[int]map[int]bool)
+	myPiece := -1
 
-	reconnect := func(reason string) bool {
-		fmt.Printf("%s reconnecting to a new peer\n", reason)
-		failedPeersMutex.Lock()
-		failedPeers[peerConn.Peer.Ip+":"+peerConn.Peer.Port] = true
-		failedPeersMutex.Unlock()
-		peerConn.Conn.Close()
-
-		newPeer, err := ConnectAndHandshake(torrent)
-		if err != nil {
-			fmt.Printf("failed to reconnect: %s\n", err)
-			return false
-		}
-
-		*peerConn = *newPeer
-		receivedBlocks = make(map[int]map[int]bool)
-		pendingRequests = make(map[int]map[int]bool)
-		return true
-	}
+	defer func() {
+        mg.RemovePeer(peerConn)
+        failedPeersMutex.Lock()
+        failedPeers[peerConn.Peer.Ip+":"+peerConn.Peer.Port] = true
+        failedPeersMutex.Unlock()
+        if myPiece >= 0 {
+            mg.ReleasePiece(myPiece)
+        }
+        peerConn.Conn.Close()
+    }()
 
 
 	const stallTimeout = 120 * time.Second
@@ -212,10 +213,8 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 		messageLen := make([]byte, 4)
 		_, err := io.ReadFull(peerConn.Conn, messageLen)
 		if err != nil {
-			if !reconnect(fmt.Sprintf("Connection error: %s", err)) {
-				return
-			}
-			continue
+			fmt.Printf("Connection error: %s\n", err)
+			return
 		}
 
 		length := binary.BigEndian.Uint32(messageLen)
@@ -228,9 +227,7 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 		message := make([]byte, length)
 		_, err = io.ReadFull(peerConn.Conn, message)
 		if err != nil {
-			if !reconnect(fmt.Sprintf("Failed to read message: %s", err)) {
-				return
-			}
+			fmt.Printf("Failed to read message: %s\n", err)
 			continue
 		}
 
@@ -240,19 +237,16 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 
 		switch messageId {
 		case byte(Choke):
-			if !reconnect("Got Choke") {
-				return
-			}
-
+			fmt.Printf("Choked!")
+			return
+			
 		case byte(Request):
-			fmt.Println("peer requested a piece")
 			pieceIdx := binary.BigEndian.Uint32(payload[0:4])
-			if piecesCheck[int(pieceIdx)] {
+			if mg.IsDone(int(pieceIdx)) {
 				sendPiece(peerConn, torrent, int(pieceIdx), downloadPath)
 			}
 
 		case byte(Bitfield):
-			fmt.Println("received bitfield")
 			hasPiecesINeed := false
 			numPieces := len(torrent.Info.Pieces)
 
@@ -261,7 +255,7 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 				bitIndex := uint(i % 8)
 				hasPiece := (payload[byteIndex] >> (7 - bitIndex)) & 1
 
-				if hasPiece == 1 && !piecesCheck[i] {
+				if hasPiece == 1 && !mg.IsDone(int(i))  {
 					hasPiecesINeed = true
 					break
 				}
@@ -276,21 +270,23 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 			}
 
 		case byte(Unchoke):
-			fmt.Println("got unchoke, requesting one piece")
-			numPieces := len(torrent.Info.Pieces)
-			for i := 0; i < numPieces; i++ {
-				if !piecesCheck[i] {
-					sendRequest(torrent, peerConn, i, downloadPath, receivedBlocks, pendingRequests)
-					break
-				}
-			}
+			if myPiece == -1 {
+                if idx, ok := mg.NextPiece(); ok {
+                    myPiece = idx
+                    sendRequest(torrent, peerConn, myPiece, downloadPath, receivedBlocks, pendingRequests)
+                } else if mg.AllDone() {
+                    return
+                }
+            }
 
 		case byte(Have):
-			pieceIndex := int(binary.BigEndian.Uint32(payload[0:4]))
-			fmt.Printf("peer has piece %d\n", pieceIndex)
-			if !piecesCheck[pieceIndex] {
-				sendRequest(torrent, peerConn, pieceIndex, downloadPath, receivedBlocks, pendingRequests)
-			}
+            pieceIndex := int(binary.BigEndian.Uint32(payload[0:4]))
+            if myPiece == -1 && !mg.IsDone(pieceIndex) {
+                if idx, ok := mg.NextPiece(); ok {
+                    myPiece = idx
+                    sendRequest(torrent, peerConn, myPiece, downloadPath, receivedBlocks, pendingRequests)
+                }
+            }
 
 		case byte(Piece):
 			pieceIndex := int(binary.BigEndian.Uint32(payload[0:4]))
@@ -299,10 +295,9 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 
 			fmt.Printf("received piece %d block at offset %d (%d bytes)\n", pieceIndex, begin, len(data))
 
-			if piecesCheck[pieceIndex] {
-				sendNotInterested(peerConn)
-				break
-			}
+			if mg.IsDone(pieceIndex) {
+                break
+            }
 
 			if pendingRequests[pieceIndex] != nil {
 				delete(pendingRequests[pieceIndex], begin)
@@ -313,12 +308,17 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 			}
 			receivedBlocks[pieceIndex][begin] = true
 
-			success := WritePieceToFile(torrent, pieceIndex, data, downloadPath)
+			success := WritePieceToFile(torrent, pieceIndex, begin, data, downloadPath)
 			
-			if !success{
-				fmt.Printf("error saving block: %s\n", err)
+			if !success {
+				fmt.Printf("error saving block for piece %d at offset %d\n", pieceIndex, begin)
+				mg.ReleasePiece(pieceIndex)
+				myPiece = -1
+				delete(receivedBlocks, pieceIndex)
+				delete(pendingRequests, pieceIndex)
 				break
 			}
+			
 			fmt.Printf("saved block for piece %d at offset %d\n", pieceIndex, begin)
 
 			pieceLength := int(torrent.Info.Piece_length)
@@ -334,11 +334,11 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 
 			fullPiece := ReadPieceFromFiles(torrent, pieceIndex, downloadPath)
 			if len(fullPiece) == 0 {
-				fmt.Printf("failed to read piece %d from files\n", pieceIndex)
-				delete(receivedBlocks, pieceIndex)
-				delete(pendingRequests, pieceIndex)
-				sendRequest(torrent, peerConn, pieceIndex, downloadPath, receivedBlocks, pendingRequests)
-				break
+				mg.ReleasePiece(pieceIndex)
+                myPiece = -1
+                delete(receivedBlocks, pieceIndex)
+                delete(pendingRequests, pieceIndex)
+                break
 			}
 
 			h := sha1.New()
@@ -349,38 +349,27 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, piecesCheck map[
 
 			if !bytes.Equal(hash, expectedHash[:]) {
 				fmt.Printf("piece %d verification failed, re-requesting...\n", pieceIndex)
-				delete(receivedBlocks, pieceIndex)
-				delete(pendingRequests, pieceIndex)
-				sendRequest(torrent, peerConn, pieceIndex, downloadPath, receivedBlocks, pendingRequests)
-				break
+				mg.ReleasePiece(pieceIndex)
+                myPiece = -1
+                delete(receivedBlocks, pieceIndex)
+                delete(pendingRequests, pieceIndex)
+                break
 			}
 
 			fmt.Printf("piece %d verified!\n", pieceIndex)
 
 			// err = os.WriteFile(fmt.Sprintf("%s/piece_%d", downloadPath, pieceIndex), fullPiece, 0644)
 			
-			piecesCheck[pieceIndex] = true
-			sendHave(peerConn, pieceIndex)
-			delete(receivedBlocks, pieceIndex)
-			delete(pendingRequests, pieceIndex)
-			numPieces := len(torrent.Info.Pieces)
-			for i := 0; i < numPieces; i++ {
-				if !piecesCheck[i] {
-					fmt.Printf("requesting next piece: %d\n", i)
-					sendRequest(torrent, peerConn, i, downloadPath, receivedBlocks, pendingRequests)
-					break
-				}
-			}
+			mg.MarkDone(pieceIndex)
+            mg.BroadcastHave(pieceIndex)   
+            delete(receivedBlocks, pieceIndex)
+            delete(pendingRequests, pieceIndex)
+            myPiece = -1
 
-			allDone := true
-			for i := 0; i < numPieces; i++ {
-				if !piecesCheck[i] {
-					allDone = false
-					break
-				}
-			}
-			if allDone {
-				fmt.Println("all pieces downloaded!")
+			if idx, ok := mg.NextPiece(); ok {
+                myPiece = idx
+                sendRequest(torrent, peerConn, myPiece, downloadPath, receivedBlocks, pendingRequests)
+            }else if mg.AllDone(){
 				return
 			}
 
@@ -396,7 +385,8 @@ func sendRequest(torrent *core.TorrentMetaData, peerConn *PeerConn, pieceIdx int
 	blockSize := 16384
 	pieceLength := int(torrent.Info.Piece_length)
 
-
+	delete(pendingRequests, pieceIdx)
+	
 	const maxRequests = 20
 	requested := 0
 
@@ -426,7 +416,7 @@ func sendRequest(torrent *core.TorrentMetaData, peerConn *PeerConn, pieceIdx int
 		binary.BigEndian.PutUint32(msg[5:9], uint32(pieceIdx))
 		binary.BigEndian.PutUint32(msg[9:13], uint32(begin))
 		binary.BigEndian.PutUint32(msg[13:17], uint32(actualSize))
-		peerConn.Conn.Write(msg)
+		peerConn.Write(msg)
 		fmt.Printf("requested piece %d block at offset %d\n", pieceIdx, begin)
 
 		if pendingRequests[pieceIdx] == nil {
@@ -441,14 +431,14 @@ func sendInterested(peerConn *PeerConn) {
 	msg := make([]byte, 5)
 	binary.BigEndian.PutUint32(msg[0:4], 1)
 	msg[4] = byte(Interested)
-	peerConn.Conn.Write(msg)
+	peerConn.Write(msg)
 }
 
 func sendNotInterested(peerConn *PeerConn) {
 	msg := make([]byte, 5)
 	binary.BigEndian.PutUint32(msg[0:4], 1)
 	msg[4] = byte(NotInterested)
-	peerConn.Conn.Write(msg)
+	peerConn.Write(msg)
 }
 
 func sendPiece(peerConn *PeerConn, torrent *core.TorrentMetaData, pieceIndex int, downloadPath string) {
@@ -473,7 +463,7 @@ func sendPiece(peerConn *PeerConn, torrent *core.TorrentMetaData, pieceIndex int
         binary.BigEndian.PutUint32(msg[5:9], uint32(pieceIndex))
         binary.BigEndian.PutUint32(msg[9:13], uint32(begin))
         copy(msg[13:], block)
-        peerConn.Conn.Write(msg)
+        peerConn.Write(msg)
     }
     fmt.Printf("Sent piece %d (%d bytes) to peer\n", pieceIndex, len(fullPiece))
 }
@@ -484,6 +474,6 @@ func sendHave(peerConn *PeerConn, pieceIndex int) {
 	binary.BigEndian.PutUint32(msg[0:4], 5)
 	msg[4] = byte(Have)
 	binary.BigEndian.PutUint32(msg[5:9], uint32(pieceIndex))
-	peerConn.Conn.Write(msg)
+	peerConn.Write(msg)
 	fmt.Printf("sent Have for piece %d\n", pieceIndex)
 }
