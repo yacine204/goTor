@@ -290,3 +290,15 @@ func PrintMetaData(metadata *TorrentMetaData){
 
 	
 }
+
+
+func TorrentTotalLength(torrent TorrentMetaData) int64 {
+    if len(torrent.Info.Files) == 0 {
+        return torrent.Info.Length
+    }
+    var total int64
+    for _, f := range torrent.Info.Files {
+        total += f.Length
+    }
+    return total
+}

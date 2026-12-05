@@ -11,6 +11,7 @@ type Manager struct {
     claimed map[int]bool
     total int
     peers []*PeerConn
+    received map[int]map[int]bool 
 }
 
 func NewManager(torrent *core.TorrentMetaData) *Manager {
@@ -19,6 +20,7 @@ func NewManager(torrent *core.TorrentMetaData) *Manager {
         done: make(map[int]bool, n),
         claimed: make(map[int]bool, n),
         total: n,
+        received: make(map[int]map[int]bool),
     }
 }
 
@@ -99,4 +101,31 @@ func (m *Manager) LiveKeys() map[string]bool {
         keys[p.Peer.Ip+":"+p.Peer.Port] = true
     }
     return keys
+}
+
+func (m *Manager) MarkBlockReceived(pieceIdx, begin int) {
+    m.mu.Lock()
+    defer m.mu.Unlock()
+    if m.received[pieceIdx] == nil {
+        m.received[pieceIdx] = make(map[int]bool)
+    }
+    m.received[pieceIdx][begin] = true
+}
+
+func (m *Manager) BlockReceived(pieceIdx, begin int) bool {
+    m.mu.Lock()
+    defer m.mu.Unlock()
+    return m.received[pieceIdx] != nil && m.received[pieceIdx][begin]
+}
+
+func (m *Manager) CountReceived(pieceIdx int) int {
+    m.mu.Lock()
+    defer m.mu.Unlock()
+    return len(m.received[pieceIdx])
+}
+
+func (m *Manager) ClearBlocks(pieceIdx int) {
+    m.mu.Lock()
+    defer m.mu.Unlock()
+    delete(m.received, pieceIdx)
 }
