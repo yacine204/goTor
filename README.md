@@ -34,6 +34,7 @@ logs are saved in **<download-path>/logs**
 | `utils/trackers.go` | Tracker communication (UDP/HTTP)|
 | `utils/peer.go` | Peer connection and handshake, main download loop,|
 | `utils/encoding.go` | Bencode encode/decode |
+| `utils/manager.go` | Global peers state manager to handle multi-peer download |
 
 ## Architecture 
 
