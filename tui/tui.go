@@ -63,7 +63,10 @@ var (
 	progress    float64
 	logs        []string
 	drawnHeight int
+	
 )
+
+var ReserveTop = 2
 
 func truncate(s string, w int) string {
 	r := []rune(s)
@@ -76,7 +79,7 @@ func truncate(s string, w int) string {
 func progressLine(cols int) string {
 	prefix := "Progress : ["
 	suffix := fmt.Sprintf("] %3d%%", int(progress*100))
-	barW := cols - len(prefix) - len(suffix)
+	barW := (cols)/2 - len(prefix) - len(suffix)
 	if barW < 1 {
 		barW = 1
 	}
@@ -89,7 +92,7 @@ func progressLine(cols int) string {
 
 func render() {
 	cols := int(termCols.Load())
-	rows := int(termRows.Load())
+	rows := int(termRows.Load()) - ReserveTop
 	if cols <= 0 {
 		cols = 80
 	}
@@ -112,7 +115,7 @@ func render() {
 		start = len(logs) - logRows
 	}
 	for _, l := range logs[start:] {
-		lines = append(lines, truncate(l, cols))
+		lines = append(lines, "    "+truncate(l, cols))
 	}
 	for len(lines) < rows {
 		lines = append(lines, "")

@@ -102,7 +102,13 @@ func GetFileFromPiece(torrent *core.TorrentMetaData, pieceIdx int, begin int,dat
 // reads a full piece from the actual files for verification
 func ReadPieceFromFiles(torrent *core.TorrentMetaData, pieceIdx int, downloadPath string) []byte {
     pieceStart := int64(pieceIdx) * torrent.Info.Piece_length
+
     pieceLength := torrent.Info.Piece_length
+    numPieces := len(torrent.Info.Pieces)
+    if pieceIdx == numPieces-1 {
+        totalLen := core.TorrentTotalLength(*torrent)
+        pieceLength = totalLen - int64(numPieces-1)*torrent.Info.Piece_length
+    }
     pieceData := make([]byte, pieceLength)
     
     for _, file := range torrent.Info.Files {
@@ -148,7 +154,13 @@ func ReadPieceFromFiles(torrent *core.TorrentMetaData, pieceIdx int, downloadPat
 // clears a piece from files (for redownload)
 func ClearPieceFromFiles(torrent *core.TorrentMetaData, pieceIdx int, downloadPath string) {
     pieceStart := int64(pieceIdx) * torrent.Info.Piece_length
+
     pieceLength := torrent.Info.Piece_length
+    numPieces := len(torrent.Info.Pieces)
+    if pieceIdx == numPieces-1 {
+        totalLen := core.TorrentTotalLength(*torrent)
+        pieceLength = totalLen - int64(numPieces-1)*torrent.Info.Piece_length
+    }
     
     for _, file := range torrent.Info.Files {
         fileStart := file.Offset

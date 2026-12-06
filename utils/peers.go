@@ -287,6 +287,31 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, downloadPath str
 			begin := int(binary.BigEndian.Uint32(payload[4:8]))
 			data := payload[8:]
 
+			numPieces := len(torrent.Info.Pieces)
+			if pieceIndex < 0 || pieceIndex >= numPieces {
+				fmt.Printf("invalid piece index %d\n", pieceIndex)
+				break
+			}
+			pieceLen := int(torrent.Info.Piece_length)
+			if pieceIndex == numPieces-1 {
+				totalLen := core.TorrentTotalLength(*torrent)
+				pieceLen = int(totalLen - int64(numPieces-1)*int64(torrent.Info.Piece_length))
+			}
+			blockSize := 16384
+			if begin < 0 || begin%blockSize != 0 || begin >= pieceLen {
+				fmt.Printf("invalid block offset %d for piece %d\n", begin, pieceIndex)
+				break
+			}
+			want := blockSize
+			if begin+want > pieceLen {
+				want = pieceLen - begin
+			}
+			if len(data) != want {
+				fmt.Printf("block size mismatch: got %d want %d (piece %d offset %d)\n",
+					len(data), want, pieceIndex, begin)
+				break
+			}
+
 			fmt.Printf("received piece %d block at offset %d (%d bytes)\n", pieceIndex, begin, len(data))
 
 			if mg.IsDone(pieceIndex) {
@@ -310,14 +335,8 @@ func BitLoop(peerConn *PeerConn, torrent *core.TorrentMetaData, downloadPath str
 			mg.MarkBlockReceived(pieceIndex, begin)
 			fmt.Printf("saved block for piece %d at offset %d\n", pieceIndex, begin)
 
-			pieceLength := int(torrent.Info.Piece_length)
-			blockSize := 16384
-			actualLen := pieceLength
-			numPieces := len(torrent.Info.Pieces)
-			if pieceIndex == numPieces-1 {
-				totalLen := core.TorrentTotalLength(*torrent)
-				actualLen = int(totalLen - int64(numPieces-1)*int64(pieceLength))
-			}
+			
+			actualLen := pieceLen
 			totalBlocks := (actualLen + blockSize - 1) / blockSize
 
 			if mg.CountReceived(pieceIndex) < totalBlocks {
@@ -383,13 +402,27 @@ func sendRequest(torrent *core.TorrentMetaData, peerConn *PeerConn, pieceIdx int
 		totalLen := core.TorrentTotalLength(*torrent)
 		pieceLength = int(totalLen - int64(numPieces-1)*torrent.Info.Piece_length)
 	}
-	
-	const maxRequests = 50
+
+	const targetInFlight = 32
 	const pendingTimeout = 10 * time.Second
 	now := time.Now()
-	requested := 0
 
-	for begin := 0; begin < pieceLength && requested < maxRequests; begin += blockSize {
+	inflight := 0
+	if pendingRequests[pieceIdx] != nil {
+		for begin, t := range pendingRequests[pieceIdx] {
+			if mg.BlockReceived(pieceIdx, begin) || now.Sub(t) >= pendingTimeout {
+				delete(pendingRequests[pieceIdx], begin)
+				continue
+			}
+			inflight++
+		}
+	}
+
+	if inflight >= targetInFlight {
+		return
+	}
+
+	for begin := 0; begin < pieceLength && inflight < targetInFlight; begin += blockSize {
 		if mg.BlockReceived(pieceIdx, begin) {
 			continue
 		}
@@ -417,9 +450,10 @@ func sendRequest(torrent *core.TorrentMetaData, peerConn *PeerConn, pieceIdx int
 			pendingRequests[pieceIdx] = make(map[int]time.Time)
 		}
 		pendingRequests[pieceIdx][begin] = now
-		requested++
+		inflight++
 	}
 }
+
 
 func sendInterested(peerConn *PeerConn) {
 	msg := make([]byte, 5)

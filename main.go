@@ -103,8 +103,8 @@ func main() {
 		return
 	}
 	defer stop()
-	
-	const targetPeers = 10
+
+	const targetPeers = 30
 	var wg sync.WaitGroup
 
 
