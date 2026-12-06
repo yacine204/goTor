@@ -2,14 +2,15 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 	"torrent/core"
+	"torrent/tui"
 	"torrent/utils"
-	"io"
-	"sync"
 )
 
 
@@ -96,6 +97,13 @@ func main() {
 
 	mg := utils.NewManager(metadata)
 
+	stop, err := tui.Start(logFile, mg.Progress)
+	if err != nil {
+		fmt.Printf("err: %s\n", err)
+		return
+	}
+	defer stop()
+	
 	const targetPeers = 10
 	var wg sync.WaitGroup
 

@@ -378,6 +378,12 @@ func sendRequest(torrent *core.TorrentMetaData, peerConn *PeerConn, pieceIdx int
 	blockSize := 16384
 	pieceLength := int(torrent.Info.Piece_length)
 
+	numPieces := len(torrent.Info.Pieces)
+	if pieceIdx == numPieces-1 {
+		totalLen := core.TorrentTotalLength(*torrent)
+		pieceLength = int(totalLen - int64(numPieces-1)*torrent.Info.Piece_length)
+	}
+	
 	const maxRequests = 50
 	const pendingTimeout = 10 * time.Second
 	now := time.Now()

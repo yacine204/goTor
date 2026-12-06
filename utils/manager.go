@@ -3,6 +3,7 @@ package utils
 import (
 	"sync"
 	"torrent/core"
+    "sync/atomic"
 )
 
 type Manager struct {
@@ -12,6 +13,10 @@ type Manager struct {
     total int
     peers []*PeerConn
     received map[int]map[int]bool 
+    totalBytes int64
+	doneBytes  atomic.Int64
+	pieceLen   int64
+	numPieces  int
 }
 
 func NewManager(torrent *core.TorrentMetaData) *Manager {
@@ -21,13 +26,25 @@ func NewManager(torrent *core.TorrentMetaData) *Manager {
         claimed: make(map[int]bool, n),
         total: n,
         received: make(map[int]map[int]bool),
+        totalBytes: core.TorrentTotalLength(*torrent),
+		pieceLen:   torrent.Info.Piece_length,
     }
+}
+
+func (m *Manager) pieceSize(idx int) int64 {
+	if idx == m.total-1 {
+		return m.totalBytes - int64(m.total-1)*m.pieceLen
+	}
+	return m.pieceLen
 }
 
 func (m *Manager)MarkDone(idx int){
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.done[idx] = true
+	if !m.done[idx] { 
+		m.done[idx] = true
+		m.doneBytes.Add(m.pieceSize(idx))
+	}
 	delete(m.claimed, idx)
 }
 
@@ -128,4 +145,12 @@ func (m *Manager) ClearBlocks(pieceIdx int) {
     m.mu.Lock()
     defer m.mu.Unlock()
     delete(m.received, pieceIdx)
+}
+
+
+func (m *Manager) Progress() float64 {
+	if m.totalBytes == 0 {
+		return 0
+	}
+	return float64(m.doneBytes.Load()) / float64(m.totalBytes)
 }
